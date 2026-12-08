@@ -1,0 +1,172 @@
+import time
+from pyspark.sql import functions as F
+
+#Конфігурація кластера  
+X_EXECUTORS = 2
+Y_CORES_PER_EXECUTOR = 4
+TOTAL_CORES = X_EXECUTORS * Y_CORES_PER_EXECUTOR  # 8 ядер
+
+print(f"Конфігурація кластера: X = {X_EXECUTORS} виконавці, Y = {Y_CORES_PER_EXECUTOR} ядра/виконавець (Всього: {TOTAL_CORES} ядер)")
+
+NUM_ROWS = 20_000_000
+NUM_USERS = 100_000
+SESSIONS_PER_USER = 5
+
+# Таблиця
+df_logs = (
+    spark.range(0, NUM_ROWS, numPartitions=64)  # 64 вихідні блоки Parquet
+    .withColumn("user_num", (F.rand(seed=42) * NUM_USERS).cast("int"))
+    .withColumn("user_id", F.concat(F.lit("user_"), F.lpad(F.col("user_num").cast("string"), 6, "0")))
+    .withColumn("session_num", (F.rand(seed=43) * SESSIONS_PER_USER).cast("int"))
+    .withColumn("session_id", F.concat(F.col("user_id"), F.lit("_sess_"), F.col("session_num")))
+    .withColumn("event_timestamp", (F.lit(1730000000000) + (F.rand(seed=44) * 86400000)).cast("long"))
+    .select("user_id", "session_id", "event_timestamp")
+)
+
+table_name = "lab_session_logs_final"
+df_logs.write.mode("overwrite").saveAsTable(table_name)
+
+df_raw = spark.table(table_name)
+df_raw.printSchema()
+_ = df_raw.count()  
+
+# Наївне перетасування 
+t0 = time.time()
+res_naive = (
+    df_raw
+    .groupBy("user_id", "session_id")
+    .agg((F.max("event_timestamp") - F.min("event_timestamp")).alias("duration_ms"))
+    .agg(F.avg("duration_ms").alias("avg_ms"), F.count("duration_ms").alias("cnt"))
+    .collect()[0]
+)
+time_naive = time.time() - t0
+print(f"[Наївне] Час: {time_naive:.4f} с | Сесій: {res_naive['cnt']:,} | Сер. тривалість: {res_naive['avg_ms']:,.2f} мс")
+
+# Високе перетасування
+t0 = time.time()
+res_high = (
+    df_raw
+    .repartition(256)
+    .groupBy("user_id", "session_id")
+    .agg((F.max("event_timestamp") - F.min("event_timestamp")).alias("duration_ms"))
+    .agg(F.avg("duration_ms").alias("avg_ms"), F.count("duration_ms").alias("cnt"))
+    .collect()[0]
+)
+time_high = time.time() - t0
+print(f"[Високе] Час: {time_high:.4f} с | Сесій: {res_high['cnt']:,} | Сер. тривалість: {res_high['avg_ms']:,.2f} мс")
+
+# Оптимізоване/низьке перетасування
+t0 = time.time()
+df_opt = (
+    df_raw
+    .repartition(TOTAL_CORES, "user_id", "session_id")
+    .sortWithinPartitions("user_id", "session_id")
+    .groupBy("user_id", "session_id")
+    .agg((F.max("event_timestamp") - F.min("event_timestamp")).alias("duration_ms"))
+    .agg(F.avg("duration_ms").alias("avg_ms"), F.count("duration_ms").alias("cnt"))
+)
+res_opt = df_opt.collect()[0]
+time_opt = time.time() - t0
+print(f"[Оптимізоване]  Час: {time_opt:.4f} с | Сесій: {res_opt['cnt']:,} | Сер. тривалість: {res_opt['avg_ms']:,.2f} мс")
+
+# Заміри для закону Амдала 
+print("\nЗАМІРИ ДЛЯ ЗАКОНУ АМДАЛА")
+timings = {}
+for n in [1, 2, 4, 8]:
+    runs = []
+    for _ in range(2):
+        ts = time.time()
+        _ = (
+            df_raw
+            .repartition(n, "user_id", "session_id")
+            .sortWithinPartitions("user_id", "session_id")
+            .groupBy("user_id", "session_id")
+            .agg((F.max("event_timestamp") - F.min("event_timestamp")).alias("duration_ms"))
+            .agg(F.avg("duration_ms"))
+            .collect()
+        )
+        runs.append(time.time() - ts)
+    timings[n] = min(runs)
+    print(f"N = {n} | T({n}) = {timings[n]:.4f} сек")
+
+T1 = timings[1]
+for n in [2, 4, 8]:
+    S = T1 / timings[n]
+    P = (1 - 1 / S) / (1 - 1 / n)
+    S_max = 1 / (1 - P)
+    print(f"N = {n}: S({n}) = {S:.2f}x | P = {P*100:.2f}% | 1-P = {(1-P)*100:.2f}% | S_max = {S_max:.2f}x")
+import time
+from pyspark.sql import functions as F
+
+# Асиметричний набір даних
+NUM_SKEW_ROWS = 10_000_000
+
+df_skewed = (
+    spark.range(0, NUM_SKEW_ROWS, numPartitions=8)
+    .withColumn(
+        "user_id",
+        F.when(F.rand(seed=10) < 0.90, F.lit("user_000000"))
+         .otherwise(F.concat(F.lit("user_"), F.lpad((F.rand(seed=11) * 10000).cast("int").cast("string"), 6, "0")))
+    )
+    .withColumn("session_id", F.concat(F.col("user_id"), F.lit("_s_"), (F.rand(seed=12) * 5).cast("int")))
+    .withColumn("event_timestamp", (F.lit(1730000000000) + (F.rand(seed=13) * 86400000)).cast("long"))
+)
+
+# Метод виявлення асиметрії (Data Skew Detection)
+# Перевірка розподілу ключів 
+print("Асиметрія: Топ користувачів за часткою подій")
+df_skewed.groupBy("user_id").count().orderBy(F.desc("count")).show(3)
+
+# Перевірка перекосу по партиціях 
+skew_partitions = (
+    df_skewed
+    .repartition(8, "user_id")
+    .groupBy(F.spark_partition_id().alias("partition_id"))
+    .count()
+    .orderBy("partition_id")
+)
+print("Розподіл рядків по партиціях")
+skew_partitions.show()
+
+# Метод пом'якшення: Salting 
+
+SALT_BUCKETS = 8
+
+t_salted_start = time.time()
+
+# Локальна агрегація з додаванням солі 
+df_phase1 = (
+    df_skewed
+    .withColumn("salt", (F.rand(seed=99) * SALT_BUCKETS).cast("int"))
+    .groupBy("user_id", "session_id", "salt")
+    .agg(
+        F.max("event_timestamp").alias("part_max_ts"),
+        F.min("event_timestamp").alias("part_min_ts")
+    )
+)
+
+# Фінальна агрегація без солі 
+df_phase2 = (
+    df_phase1
+    .groupBy("user_id", "session_id")
+    .agg(
+        (F.max("part_max_ts") - F.min("part_min_ts")).alias("duration_ms")
+    )
+    .agg(F.avg("duration_ms").alias("avg_duration_ms"))
+)
+
+res_salted = df_phase2.collect()[0]["avg_duration_ms"]
+time_salted = time.time() - t_salted_start
+
+# Перевіряємо збалансованість партицій після застосування Salting
+balanced_partitions = (
+    df_skewed
+    .withColumn("salt", (F.rand(seed=99) * SALT_BUCKETS).cast("int"))
+    .repartition(8, "user_id", "salt")
+    .groupBy(F.spark_partition_id().alias("partition_id"))
+    .count()
+    .orderBy("partition_id")
+)
+print("Розподіл рядків за партиціями після SALTING ")
+balanced_partitions.show()
+print(f"Час виконання з Salting: {time_salted:.4f} с | Сер. тривалість: {res_salted:,.2f} мс")
